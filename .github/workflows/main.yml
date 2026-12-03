@@ -28,5 +28,9 @@ jobs:
         uses: nanasess/setup-chromedriver@v2
 
       - name: 'Working'
+        env:
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_USER_ID: ${{ secrets.TG_USER_ID }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python ./jlc.py ${{ secrets.JLC_USERNAME }} ${{ secrets.JLC_PASSWORD }}

@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import json
@@ -12,8 +13,43 @@ from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
+# Telegram 个人私聊通知（不发群）：TG_BOT_TOKEN + TG_USER_ID
+# TG_USER_ID 为个人数字 ID（正数）；兼容旧名 TG_CHAT_ID
+TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+TG_USER_ID = (
+    os.environ.get("TG_USER_ID", "").strip()
+    or os.environ.get("TG_CHAT_ID", "").strip()
+)
+
 def log(msg):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
+
+def tg_send(text):
+    """仅向个人私聊发送 Telegram 消息；未配置或配置为群 ID 时跳过"""
+    if not TG_BOT_TOKEN or not TG_USER_ID:
+        return False
+    # 群/超级群 chat_id 一般为负数或 -100 开头，拒绝发送
+    if TG_USER_ID.startswith("-"):
+        log("⚠ TG_USER_ID 看起来是群聊 ID，已跳过（仅支持个人私聊）")
+        return False
+    try:
+        url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage"
+        resp = requests.post(
+            url,
+            json={
+                "chat_id": TG_USER_ID,
+                "text": text,
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if resp.ok and resp.json().get("ok"):
+            return True
+        log(f"⚠ TG 发送失败: {resp.text[:200]}")
+        return False
+    except Exception as e:
+        log(f"⚠ TG 发送异常: {e}")
+        return False
 
 def extract_token_from_local_storage(driver):
     """直接从 localStorage 提取 X-JLC-AccessToken"""
@@ -321,6 +357,7 @@ def sign_in_account(username, password, account_index, total_accounts):
     wait = WebDriverWait(driver, 25)
     account_success = False
     jlc_message = ""
+    report_lines = [f"【账号 {account_index}】"]
 
     try:
         # 1. 打开签到页
@@ -362,7 +399,8 @@ def sign_in_account(username, password, account_index, total_accounts):
                 log(f"账号 {account_index} - 已输入账号密码")
             except Exception as e:
                 log(f"账号 {account_index} - ❌ 登录输入框未找到: {e}")
-                return False
+                report_lines.append(f"❌ 登录失败: 输入框未找到")
+                return False, "\n".join(report_lines)
 
             # 点击登录
             try:
@@ -373,7 +411,8 @@ def sign_in_account(username, password, account_index, total_accounts):
                 log(f"账号 {account_index} - 已点击登录按钮")
             except Exception as e:
                 log(f"账号 {account_index} - ❌ 登录按钮定位失败: {e}")
-                return False
+                report_lines.append(f"❌ 登录失败: 按钮定位失败")
+                return False, "\n".join(report_lines)
 
             # 处理滑块验证
             time.sleep(8)
@@ -450,6 +489,7 @@ def sign_in_account(username, password, account_index, total_accounts):
             log(f"账号 {account_index} - ✅ 开源平台签到成功！")
             oshwhub_success = True
             account_success = True
+            report_lines.append("✅ 开源平台: 签到成功")
         except Exception as e:
             log(f"账号 {account_index} - ⚠ 开源平台签到按钮: {e}")
             try:
@@ -457,8 +497,10 @@ def sign_in_account(username, password, account_index, total_accounts):
                 log(f"账号 {account_index} - ✅ 今天已经在开源平台签到过了！")
                 oshwhub_success = True
                 account_success = True
+                report_lines.append("✅ 开源平台: 今日已签到")
             except:
                 log(f"账号 {account_index} - ❌ 开源平台签到失败")
+                report_lines.append("❌ 开源平台: 签到失败")
 
         time.sleep(3)
 
@@ -494,14 +536,19 @@ def sign_in_account(username, password, account_index, total_accounts):
             if jindou_success:
                 account_success = account_success and True
                 log(f"账号 {account_index} - ✅ 金豆签到流程完成")
+                report_lines.append("✅ 金豆签到: 完成")
             else:
                 log(f"账号 {account_index} - ❌ 金豆签到流程失败")
+                report_lines.append("❌ 金豆签到: 失败")
+            if jlc_message:
+                report_lines.append(jlc_message.strip())
         else:
             log(f"账号 {account_index} - ❌ 无法提取到 token 或 secretkey，跳过金豆签到")
             if not access_token:
                 log(f"账号 {account_index} - ❌ Token 提取失败")
             if not secretkey:
                 log(f"账号 {account_index} - ❌ SecretKey 提取失败")
+            report_lines.append("❌ 金豆签到: 无法提取 token/secretkey")
             
             # 保存页面源码和截图用于调试
             try:
@@ -519,6 +566,7 @@ def sign_in_account(username, password, account_index, total_accounts):
 
     except Exception as e:
         log(f"账号 {account_index} - ❌ 程序执行错误: {e}")
+        report_lines.append(f"❌ 程序异常: {e}")
         try:
             driver.save_screenshot(f"error_screenshot_account_{account_index}.png")
         except:
@@ -531,8 +579,9 @@ def sign_in_account(username, password, account_index, total_accounts):
     # 输出账号处理结果
     if jlc_message:
         log(f"账号 {account_index} - 金豆签到结果:\n{jlc_message}")
-    
-    return account_success
+
+    report = "\n".join(report_lines)
+    return account_success, report
 
 def main():
     if len(sys.argv) < 3:
@@ -549,14 +598,20 @@ def main():
     
     total_accounts = len(usernames)
     log(f"开始处理 {total_accounts} 个账号的签到任务")
+    if TG_BOT_TOKEN and TG_USER_ID and not TG_USER_ID.startswith("-"):
+        log("已启用 Telegram 个人私聊推送")
+    else:
+        log("未配置 TG_BOT_TOKEN / TG_USER_ID（个人 ID），跳过 Telegram 推送")
     
     success_count = 0
     failed_accounts = []
+    account_reports = []
     
     for i, (username, password) in enumerate(zip(usernames, passwords), 1):
         log(f"开始处理第 {i} 个账号")
         
-        success = sign_in_account(username, password, i, total_accounts)
+        success, report = sign_in_account(username, password, i, total_accounts)
+        account_reports.append(report)
         
         if success:
             success_count += 1
@@ -582,6 +637,20 @@ def main():
     else:
         log("✅ 所有账号签到成功!")
     log("=" * 50)
+
+    # 推送 Telegram 汇总日志
+    summary_lines = [
+        "嘉立创自动签到结果",
+        f"时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"总账号: {total_accounts} | 成功: {success_count} | 失败: {len(failed_accounts)}",
+    ]
+    if failed_accounts:
+        summary_lines.append(f"失败序号: {', '.join(map(str, failed_accounts))}")
+    summary_lines.append("")
+    summary_lines.extend(account_reports)
+    tg_text = "\n".join(summary_lines)
+    if tg_send(tg_text):
+        log("✅ 已推送 Telegram 日志")
 
 if __name__ == "__main__":
     main()
