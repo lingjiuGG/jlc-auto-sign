@@ -51,6 +51,80 @@ def tg_send(text):
         log(f"⚠ TG 发送异常: {e}")
         return False
 
+OSHW_SIGN_PAGE = "https://oshwhub.com/sign_in"
+OSHW_PROFILE_URL = "https://oshwhub.com/api/users/getSignInProfile"
+OSHW_SIGN_URL = "https://oshwhub.com/api/users/signIn"
+# 直接进入 passport 登录页（oshwhub 未登录时不一定会自动跳转，尤其是无头模式）
+PASSPORT_LOGIN_URL = (
+    "https://passport.jlc.com/login?appId=JLC_OSHWHUB"
+    "&redirectUrl=https%3A%2F%2Foshwhub.com%2Fsign_in&backCode=1"
+)
+
+def oshwhub_sign_via_api(driver, account_index):
+    """复用浏览器登录后的 Cookie，直接调用开源平台签到接口（参考 LCAutoSign.py）。
+    返回 (状态, 说明)：状态 True=成功/已签到，False=失败，None=无法判断（未登录等）
+    """
+    try:
+        ua = driver.execute_script("return navigator.userAgent;")
+        session = requests.Session()
+        for c in driver.get_cookies():
+            session.cookies.set(c["name"], c["value"], domain=c.get("domain"), path=c.get("path", "/"))
+        headers = {
+            "User-Agent": ua,
+            "Accept": "application/json, text/plain, */*",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+            "Referer": OSHW_SIGN_PAGE,
+        }
+
+        def get_profile():
+            resp = session.get(f"{OSHW_PROFILE_URL}?_t={int(time.time() * 1000)}", headers=headers, timeout=20)
+            data = resp.json()
+            if data.get("code") == 401:
+                raise PermissionError("未登录或登录已失效")
+            result = data.get("result")
+            if not isinstance(result, dict):
+                raise ValueError(f"返回数据异常: {data.get('message', data)}")
+            return result
+
+        before = get_profile()
+        if before.get("isTodaySignIn"):
+            msg = f"今日已签到，总积分 {before.get('total_point')}，本周 {before.get('week_signIn_days')} 天"
+            log(f"账号 {account_index} - ✅ 开源平台(API) {msg}")
+            return True, msg
+
+        resp = session.post(OSHW_SIGN_URL, data={"_t": int(time.time() * 1000)}, headers=headers, timeout=20)
+        sign_result = resp.json()
+        after = get_profile()
+        if after.get("isTodaySignIn") or sign_result.get("success"):
+            gained = None
+            if before.get("total_point") is not None and after.get("total_point") is not None:
+                gained = after["total_point"] - before["total_point"]
+            msg = f"签到成功，总积分 {after.get('total_point')}"
+            if gained:
+                msg += f"（+{gained}）"
+            log(f"账号 {account_index} - ✅ 开源平台(API) {msg}")
+            return True, msg
+        msg = str(sign_result.get("message") or "签到失败")
+        log(f"账号 {account_index} - ❌ 开源平台(API) {msg}")
+        return False, msg
+    except PermissionError as e:
+        log(f"账号 {account_index} - ⚠ 开源平台(API) {e}")
+        return None, str(e)
+    except Exception as e:
+        log(f"账号 {account_index} - ⚠ 开源平台(API) 调用异常: {e}")
+        return None, str(e)
+
+def extract_token_from_cookies(driver):
+    """从浏览器 Cookie 中尝试获取 X-JLC-AccessToken"""
+    try:
+        for c in driver.get_cookies():
+            if c.get("name", "").lower() == "x-jlc-accesstoken" and c.get("value"):
+                log(f"✅ 从 Cookie 提取到 token: {c['value'][:30]}...")
+                return c["value"]
+    except Exception as e:
+        log(f"❌ 从 Cookie 提取 token 失败: {e}")
+    return None
+
 def extract_token_from_local_storage(driver):
     """直接从 localStorage 提取 X-JLC-AccessToken"""
     try:
@@ -146,9 +220,11 @@ class JLCClient:
             'x-jlc-clienttype': 'WEB',
             'accept': 'application/json, text/plain, */*',
             'x-jlc-accesstoken': access_token,
-            'secretkey': secretkey,
             'Referer': 'https://m.jlc.com/mapp/pages/my/index',
         }
+        # secretkey 提取不到时仅凭 token 尝试（参考脚本只需 X-JLC-AccessToken）
+        if secretkey:
+            self.headers['secretkey'] = secretkey
         self.account_index = account_index
         self.message = ""
         
@@ -351,8 +427,21 @@ def sign_in_account(username, password, account_index, total_accounts):
     # Selenium 4：通过 set_capability 启用性能日志（desired_capabilities 已移除）
     chrome_options.set_capability('goog:loggingPrefs', {'performance': 'ALL'})
 
+    chrome_options.add_argument("--lang=zh-CN")
+
     driver = webdriver.Chrome(options=chrome_options)
-    driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    try:
+        # 去掉 UA 中的 Headless 标记，并对所有新页面隐藏 webdriver 特征
+        real_ua = driver.execute_script("return navigator.userAgent;")
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", {
+            "userAgent": real_ua.replace("HeadlessChrome", "Chrome"),
+            "acceptLanguage": "zh-CN,zh;q=0.9",
+        })
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+        })
+    except Exception as e:
+        log(f"账号 {account_index} - ⚠ 浏览器伪装设置失败: {e}")
     
     wait = WebDriverWait(driver, 25)
     account_success = False
@@ -364,12 +453,22 @@ def sign_in_account(username, password, account_index, total_accounts):
         driver.get("https://oshwhub.com/sign_in")
         log(f"账号 {account_index} - 已打开 JLC 签到页")
         
-        # 延长等待时间
-        time.sleep(12 + random.randint(2, 5))
+        # 等待 oshwhub 自动跳转到登录页（最多 20 秒）
+        for _ in range(10):
+            time.sleep(2)
+            if "passport.jlc.com" in driver.current_url:
+                break
         current_url = driver.current_url
 
+        # 未自动跳转时（页面只显示“登录”链接），直接进入登录页
+        if "passport.jlc.com" not in current_url:
+            log(f"账号 {account_index} - 未自动跳转登录页，直接打开登录页")
+            driver.get(PASSPORT_LOGIN_URL)
+            time.sleep(5)
+            current_url = driver.current_url
+
         # 2. 登录流程
-        if "passport.jlc.com/login" in current_url:
+        if "passport.jlc.com" in current_url:
             log(f"账号 {account_index} - 检测到未登录状态，正在执行登录流程...")
 
             try:
@@ -467,7 +566,20 @@ def sign_in_account(username, password, account_index, total_accounts):
                     break
                 time.sleep(2)
             else:
-                log(f"账号 {account_index} - ⚠ 跳转超时，但继续执行")
+                log(f"账号 {account_index} - ❌ 登录后未跳转，可能是滑块验证未通过或账号密码错误")
+                try:
+                    driver.save_screenshot(f"login_failed_account_{account_index}.png")
+                    err_text = driver.execute_script(
+                        "var e=document.querySelector('.el-message, .el-form-item__error, [class*=error]');"
+                        "return e ? e.innerText : '';"
+                    )
+                    if err_text:
+                        log(f"账号 {account_index} - 页面提示: {err_text}")
+                        report_lines.append(f"页面提示: {err_text}")
+                except Exception:
+                    pass
+                report_lines.append("❌ 登录失败: 未跳转（滑块/密码问题）")
+                return False, "\n".join(report_lines)
 
         # 3. 开源平台签到
         log(f"账号 {account_index} - 等待签到页加载...")
@@ -479,28 +591,43 @@ def sign_in_account(username, password, account_index, total_accounts):
         except:
             pass
 
-        # 执行开源平台签到
+        # 执行开源平台签到：优先走接口（复用登录 Cookie），失败再点页面按钮
         oshwhub_success = False
-        try:
-            sign_btn = wait.until(
-                EC.element_to_be_clickable((By.XPATH, '//span[contains(text(),"立即签到")]'))
-            )
-            sign_btn.click()
-            log(f"账号 {account_index} - ✅ 开源平台签到成功！")
+        api_ok, api_msg = oshwhub_sign_via_api(driver, account_index)
+        if api_ok:
             oshwhub_success = True
             account_success = True
-            report_lines.append("✅ 开源平台: 签到成功")
-        except Exception as e:
-            log(f"账号 {account_index} - ⚠ 开源平台签到按钮: {e}")
+            report_lines.append(f"✅ 开源平台: {api_msg}")
+        else:
+            log(f"账号 {account_index} - 接口签到未成功({api_msg})，尝试点击页面按钮")
             try:
-                signed_text = driver.find_element(By.XPATH, '//span[contains(text(),"已签到")]')
-                log(f"账号 {account_index} - ✅ 今天已经在开源平台签到过了！")
+                sign_btn = wait.until(
+                    EC.element_to_be_clickable((
+                        By.XPATH,
+                        '//*[contains(normalize-space(text()),"立即签到") '
+                        'or contains(@title,"立即签到")]'
+                    ))
+                )
+                try:
+                    sign_btn.click()
+                except Exception:
+                    driver.execute_script("arguments[0].click();", sign_btn)
+                time.sleep(3)
+                log(f"账号 {account_index} - ✅ 开源平台签到成功！")
                 oshwhub_success = True
                 account_success = True
-                report_lines.append("✅ 开源平台: 今日已签到")
-            except:
-                log(f"账号 {account_index} - ❌ 开源平台签到失败")
-                report_lines.append("❌ 开源平台: 签到失败")
+                report_lines.append("✅ 开源平台: 签到成功")
+            except Exception as e:
+                log(f"账号 {account_index} - ⚠ 开源平台签到按钮: {type(e).__name__}")
+                try:
+                    driver.find_element(By.XPATH, '//*[contains(text(),"已签到")]')
+                    log(f"账号 {account_index} - ✅ 今天已经在开源平台签到过了！")
+                    oshwhub_success = True
+                    account_success = True
+                    report_lines.append("✅ 开源平台: 今日已签到")
+                except Exception:
+                    log(f"账号 {account_index} - ❌ 开源平台签到失败")
+                    report_lines.append(f"❌ 开源平台: 签到失败（{api_msg}）")
 
         time.sleep(3)
 
@@ -518,15 +645,16 @@ def sign_in_account(username, password, account_index, total_accounts):
         navigate_and_interact_m_jlc(driver, account_index)
         
         # 提取 token (从 localStorage)
-        access_token = extract_token_from_local_storage(driver)
+        access_token = extract_token_from_local_storage(driver) or extract_token_from_cookies(driver)
         
-        # 提取 secretkey (从 DevTools)
+        # 提取 secretkey (从 DevTools)，提取不到也允许仅用 token 尝试
         secretkey = extract_secretkey_from_devtools(driver)
         
-        if access_token and secretkey:
-            log(f"账号 {account_index} - ✅ 成功提取 token 和 secretkey")
+        if access_token:
+            log(f"账号 {account_index} - ✅ 成功提取 token" + ("和 secretkey" if secretkey else "（无 secretkey）"))
             log(f"  Token: {access_token[:30]}...")
-            log(f"  SecretKey: {secretkey[:20]}...")
+            if secretkey:
+                log(f"  SecretKey: {secretkey[:20]}...")
             
             # 创建 JLC 客户端并执行完整流程
             jlc_client = JLCClient(access_token, secretkey, account_index)
@@ -543,18 +671,15 @@ def sign_in_account(username, password, account_index, total_accounts):
             if jlc_message:
                 report_lines.append(jlc_message.strip())
         else:
-            log(f"账号 {account_index} - ❌ 无法提取到 token 或 secretkey，跳过金豆签到")
-            if not access_token:
-                log(f"账号 {account_index} - ❌ Token 提取失败")
-            if not secretkey:
-                log(f"账号 {account_index} - ❌ SecretKey 提取失败")
-            report_lines.append("❌ 金豆签到: 无法提取 token/secretkey")
+            log(f"账号 {account_index} - ❌ 无法提取到 token，跳过金豆签到")
+            report_lines.append("❌ 金豆签到: 无法提取 token")
             
             # 保存页面源码和截图用于调试
             try:
-                # 检查所有 localStorage 内容
-                all_storage = driver.execute_script("return JSON.stringify(window.localStorage);")
-                log(f"账号 {account_index} - localStorage 内容: {all_storage}")
+                # 仅输出 localStorage 的键名与当前地址，避免泄露密钥/刷屏
+                storage_keys = driver.execute_script("return Object.keys(window.localStorage);")
+                log(f"账号 {account_index} - 当前地址: {driver.current_url}")
+                log(f"账号 {account_index} - localStorage 键: {storage_keys}")
                 
                 page_source = driver.page_source
                 with open(f"debug_page_account_{account_index}.html", "w", encoding="utf-8") as f:
