@@ -471,7 +471,14 @@ class JLCClient:
             else:
                 response = requests.post(url, headers=self.headers, json=data, timeout=10)
             
-            return response.json()
+            try:
+                return response.json()
+            except ValueError:
+                # 非 JSON 通常是风控/WAF 拦截页，记录状态与片段便于排查
+                snippet = response.text[:150].replace("\n", " ")
+                log(f"账号 {self.account_index} - ❌ 非 JSON 响应 HTTP {response.status_code} "
+                    f"({response.headers.get('content-type', '')}): {snippet}")
+                return None
         except Exception as e:
             log(f"账号 {self.account_index} - ❌ 请求失败 ({url}): {e}")
             return None
@@ -570,7 +577,7 @@ class JLCClient:
     
     def result_text(self, ok):
         """金豆结果行（与青龙脚本风格一致）"""
-        who = mask_account(self.customer_code) if self.customer_code else "未知"
+        who = mask_account(self.customer_code) if self.customer_code else f"序号{self.account_index}"
         if not ok:
             return f"❌ 账号({who})：{self.error or '金豆签到失败'}"
         total = f"，当前总数：{_fmt_num(self.total)}" if self.total is not None else ""
