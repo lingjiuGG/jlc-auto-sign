@@ -24,6 +24,12 @@ TG_PROXY_PORT = os.environ.get("TG_PROXY_PORT", "").strip()
 TG_PROXY_AUTH = os.environ.get("TG_PROXY_AUTH", "").strip()
 TG_MAX_LEN = 3800  # Telegram 单条消息上限 4096，留出余量
 
+# 🏭 嘉立创商城：固定环境变量 OSHW_COOKIE（X-JLC-AccessToken，多账号用逗号或换行分隔）
+OSHW_COOKIE = os.environ.get("OSHW_COOKIE", "").strip()
+JLC_ASSETS_URL = "https://m.jlc.com/api/appPlatform/center/assets/selectPersonalAssetsInfo"
+JLC_SIGN_URL = "https://m.jlc.com/api/activity/sign/signIn?source=3"
+JLC_SEVENTH_URL = "https://m.jlc.com/api/activity/sign/receiveVoucher"
+
 def log(msg):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
@@ -31,6 +37,82 @@ def mask_account(value):
     """账号脱敏：保留前后各 2 位"""
     value = str(value or "")
     return value[:2] + "****" + value[-2:] if len(value) >= 4 else "****"
+
+def parse_oshw_cookie(raw):
+    """解析 OSHW_COOKIE：支持逗号 / 换行分隔的多个 AccessToken。
+    若某一项是 Cookie 字符串，则尝试提取 X-JLC-AccessToken。
+    """
+    tokens = []
+    text = (raw or "").replace("\r\n", "\n")
+    for part in text.replace(",", "\n").split("\n"):
+        item = part.strip()
+        if not item or item.startswith("#"):
+            continue
+        lower = item.lower()
+        if "x-jlc-accesstoken=" in lower:
+            found = None
+            for seg in item.split(";"):
+                seg = seg.strip()
+                if seg.lower().startswith("x-jlc-accesstoken="):
+                    found = seg.split("=", 1)[1].strip()
+                    break
+            if found:
+                tokens.append(found)
+            else:
+                tokens.append(item)
+        else:
+            tokens.append(item)
+    return tokens
+
+def sign_in_mall_with_token(token, account_index=1, retries=3, backoff=10):
+    """🏭 嘉立创商城签到（与青龙 LCAutoSign.sign_in_jlc 一致，仅需 X-JLC-AccessToken）"""
+    headers = {
+        "X-JLC-AccessToken": token,
+        "User-Agent": MOBILE_UA,
+    }
+    who = mask_account(token)
+    for attempt in range(1, retries + 1):
+        try:
+            assets_resp = requests.get(JLC_ASSETS_URL, headers=headers, timeout=15)
+            assets_resp.raise_for_status()
+            assets = (assets_resp.json().get("data") or {})
+            customer_code = assets.get("customerCode") or "未知"
+            who = mask_account(customer_code)
+            total_before = assets.get("integralVoucher", 0)
+
+            sign_resp = requests.get(JLC_SIGN_URL, headers=headers, timeout=15)
+            sign_resp.raise_for_status()
+            result = sign_resp.json()
+            if not result.get("success"):
+                message = result.get("message", "未知错误")
+                log(f"ℹ️ [商城账号{who}] {message}")
+                if "已签到" in str(message) or "重复" in str(message):
+                    return f"账号({who})：今日无新增金豆"
+                return f"❌ 账号({who})：{message}"
+
+            data = result.get("data") or {}
+            gain = data.get("gainNum")
+            if not data.get("status"):
+                return f"账号({who})：今日无新增金豆"
+            if gain:
+                log(f"✅ [商城账号{who}] 获取 {gain} 个金豆")
+                return f"✅ 账号({who})：获取{gain}个金豆，当前总数：{total_before + gain}"
+
+            seventh = requests.get(JLC_SEVENTH_URL, headers=headers, timeout=15)
+            seventh.raise_for_status()
+            if seventh.json().get("success"):
+                return f"🎉 账号({who})：第七天签到成功，当前金豆总数：{total_before + 8}"
+            return f"账号({who})：今日无新增金豆"
+        except requests.RequestException as error:
+            log(f"⚠ [商城账号{who}] 第{attempt}次请求失败：{type(error).__name__}")
+            if attempt < retries:
+                time.sleep(backoff * attempt)
+            else:
+                return f"❌ 账号({who})：请求失败"
+        except Exception as error:
+            log(f"❌ [商城账号{who}] {type(error).__name__}: {error}")
+            return f"❌ 账号({who})：{error}"
+    return f"❌ 账号({who})：签到失败"
 
 def tg_enabled():
     if not TG_BOT_TOKEN or not TG_USER_ID:
@@ -663,8 +745,8 @@ def navigate_and_interact_m_jlc(driver, account_index):
     except Exception as e:
         log(f"账号 {account_index} - 交互操作出错: {e}")
 
-def sign_in_account(username, password, account_index, total_accounts):
-    """为单个账号执行完整的签到流程"""
+def sign_in_account(username, password, account_index, total_accounts, mall_token=None):
+    """为单个账号执行完整的签到流程。mall_token 来自 OSHW_COOKIE 时，商城签到走固定 Token。"""
     log(f"开始处理账号 {account_index}/{total_accounts}")
     
     chrome_options = Options()
@@ -854,66 +936,52 @@ def sign_in_account(username, password, account_index, total_accounts):
 
         time.sleep(3)
 
-        # 4. 金豆签到流程
-        log(f"账号 {account_index} - 开始金豆签到流程...")
-        
-        # 跳转到 m.jlc.com
-        # 切换为手机 UA 后再访问 m.jlc.com，否则会被重定向到 www.jlc.com
-        driver.execute_cdp_cmd("Network.setUserAgentOverride", {
-            "userAgent": MOBILE_UA,
-            "acceptLanguage": "zh-CN,zh;q=0.9",
-        })
-        driver.get("https://m.jlc.com/")
-        log(f"账号 {account_index} - 已访问 m.jlc.com，等待页面加载...")
-        
-        # 延长等待时间
-        time.sleep(15)
-        
-        # 进行交互操作以触发网络请求
-        navigate_and_interact_m_jlc(driver, account_index)
-        
-        # 提取 token (从 localStorage)
-        access_token = extract_token_from_local_storage(driver) or extract_token_from_cookies(driver)
-        
-        # 提取 secretkey (从 DevTools)，提取不到也允许仅用 token 尝试
-        secretkey = extract_secretkey_from_devtools(driver)
-        
-        if access_token:
-            log(f"账号 {account_index} - ✅ 成功提取 token" + ("和 secretkey" if secretkey else "（无 secretkey）"))
-            log(f"  Token: {access_token[:30]}...")
-            if secretkey:
-                log(f"  SecretKey: {secretkey[:20]}...")
-            
-            # 创建 JLC 客户端并执行完整流程
-            jlc_client = JLCClient(access_token, secretkey, account_index)
-            jindou_success = jlc_client.execute_full_process()
-            jlc_message = jlc_client.message
-            
-            if jindou_success:
-                account_success = account_success and True
-                log(f"账号 {account_index} - ✅ 金豆签到流程完成")
-                jindou_text = jlc_client.result_text(True)
-            else:
-                log(f"账号 {account_index} - ❌ 金豆签到流程失败")
-                jindou_text = jlc_client.result_text(False)
+        # 4. 金豆 / 商城签到
+        if mall_token:
+            log(f"账号 {account_index} - 使用 OSHW_COOKIE 固定 Token 进行商城签到")
+            jindou_text = sign_in_mall_with_token(mall_token, account_index)
+            jlc_message = jindou_text
+            log(f"账号 {account_index} - 商城签到结果: {jindou_text}")
         else:
-            log(f"账号 {account_index} - ❌ 无法提取到 token，跳过金豆签到")
-            jindou_text = f"❌ 账号({mask_account(username)})：无法提取 token，已跳过"
-            
-            # 保存页面源码和截图用于调试
-            try:
-                # 仅输出 localStorage 的键名与当前地址，避免泄露密钥/刷屏
-                storage_keys = driver.execute_script("return Object.keys(window.localStorage);")
-                log(f"账号 {account_index} - 当前地址: {driver.current_url}")
-                log(f"账号 {account_index} - localStorage 键: {storage_keys}")
-                
-                page_source = driver.page_source
-                with open(f"debug_page_account_{account_index}.html", "w", encoding="utf-8") as f:
-                    f.write(page_source)
-                driver.save_screenshot(f"debug_screenshot_account_{account_index}.png")
-                log(f"账号 {account_index} - 已保存调试信息")
-            except Exception as e:
-                log(f"账号 {account_index} - 保存调试信息失败: {e}")
+            log(f"账号 {account_index} - 未配置对应 OSHW_COOKIE，尝试从浏览器提取 token...")
+            # 跳转到 m.jlc.com（手机 UA，避免被重定向到 www.jlc.com）
+            driver.execute_cdp_cmd("Network.setUserAgentOverride", {
+                "userAgent": MOBILE_UA,
+                "acceptLanguage": "zh-CN,zh;q=0.9",
+            })
+            driver.get("https://m.jlc.com/")
+            log(f"账号 {account_index} - 已访问 m.jlc.com，等待页面加载...")
+            time.sleep(15)
+            navigate_and_interact_m_jlc(driver, account_index)
+            access_token = extract_token_from_local_storage(driver) or extract_token_from_cookies(driver)
+            secretkey = extract_secretkey_from_devtools(driver)
+            if access_token:
+                log(f"账号 {account_index} - ✅ 成功提取 token" + ("和 secretkey" if secretkey else "（无 secretkey）"))
+                log(f"  Token: {access_token[:30]}...")
+                if secretkey:
+                    log(f"  SecretKey: {secretkey[:20]}...")
+                jlc_client = JLCClient(access_token, secretkey, account_index)
+                jindou_success = jlc_client.execute_full_process()
+                jlc_message = jlc_client.message
+                if jindou_success:
+                    log(f"账号 {account_index} - ✅ 金豆签到流程完成")
+                    jindou_text = jlc_client.result_text(True)
+                else:
+                    log(f"账号 {account_index} - ❌ 金豆签到流程失败")
+                    jindou_text = jlc_client.result_text(False)
+            else:
+                log(f"账号 {account_index} - ❌ 无法提取到 token，跳过金豆签到")
+                jindou_text = f"❌ 账号({mask_account(username)})：无法提取 token，已跳过"
+                try:
+                    storage_keys = driver.execute_script("return Object.keys(window.localStorage);")
+                    log(f"账号 {account_index} - 当前地址: {driver.current_url}")
+                    log(f"账号 {account_index} - localStorage 键: {storage_keys}")
+                    with open(f"debug_page_account_{account_index}.html", "w", encoding="utf-8") as f:
+                        f.write(driver.page_source)
+                    driver.save_screenshot(f"debug_screenshot_account_{account_index}.png")
+                    log(f"账号 {account_index} - 已保存调试信息")
+                except Exception as e:
+                    log(f"账号 {account_index} - 保存调试信息失败: {e}")
 
     except Exception as e:
         log(f"账号 {account_index} - ❌ 程序执行错误: {e}")
@@ -949,8 +1017,13 @@ def main():
         log("❌ 错误: 账号和密码数量不匹配!")
         sys.exit(1)
     
+    mall_tokens = parse_oshw_cookie(OSHW_COOKIE)
     total_accounts = len(usernames)
     log(f"开始处理 {total_accounts} 个账号的签到任务")
+    if mall_tokens:
+        log(f"已配置 OSHW_COOKIE，商城签到使用固定 Token（{len(mall_tokens)} 个）")
+    else:
+        log("未配置 OSHW_COOKIE，商城签到将尝试从浏览器提取 token")
     if TG_BOT_TOKEN and TG_USER_ID and not TG_USER_ID.startswith("-"):
         log("已启用 Telegram 个人私聊推送")
     else:
@@ -965,7 +1038,9 @@ def main():
         log(f"开始处理第 {i} 个账号")
         
         try:
-            success, oshw_text, jindou_text = sign_in_account(username, password, i, total_accounts)
+            mall_token = mall_tokens[i - 1] if i - 1 < len(mall_tokens) else None
+            success, oshw_text, jindou_text = sign_in_account(
+                username, password, i, total_accounts, mall_token=mall_token)
         except Exception as e:
             log(f"❌ 第 {i} 个账号运行异常: {type(e).__name__}")
             success = False
@@ -998,6 +1073,15 @@ def main():
     else:
         log("✅ 所有账号签到成功!")
     log("=" * 50)
+
+    # OSHW_COOKIE 多余的 Token：单独补跑商城签到
+    if len(mall_tokens) > total_accounts:
+        log(f"OSHW_COOKIE 还有 {len(mall_tokens) - total_accounts} 个多余 Token，单独执行商城签到")
+        for extra_i, token in enumerate(mall_tokens[total_accounts:], total_accounts + 1):
+            line = sign_in_mall_with_token(token, extra_i)
+            jindou_lines.append(line)
+            log(f"多余 Token #{extra_i} 结果: {line}")
+            time.sleep(random.randint(2, 5))
 
     # 推送 Telegram 汇总（个人私聊）
     notify_text = build_notify_text(oshw_blocks, jindou_lines)
