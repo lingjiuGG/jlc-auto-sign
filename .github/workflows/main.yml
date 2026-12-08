@@ -32,6 +32,6 @@ jobs:
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_USER_ID: ${{ secrets.TG_USER_ID }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          OSHW_COOKIE: ${{ secrets.OSHW_COOKIE }}
+          JLC_TOKEN_LIST: ${{ secrets.JLC_TOKEN_LIST }}
         run: |
           python ./jlc.py ${{ secrets.JLC_USERNAME }} ${{ secrets.JLC_PASSWORD }}
