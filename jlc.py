@@ -47,6 +47,41 @@ def tg_proxies():
     proxy = f"http://{auth}{TG_PROXY_HOST}:{TG_PROXY_PORT}"
     return {"http": proxy, "https": proxy}
 
+# 商城接口代理：JLC_PROXY=username:password@host:port（也可只写 host:port）
+JLC_PROXY = os.environ.get("JLC_PROXY", "").strip()
+JLC_REQUEST_TIMEOUT = 25  # 商城接口超时（秒）
+
+def parse_jlc_proxy(raw):
+    """解析 username:password@host:port，返回 (proxy_url, host, port)；无效则返回 None"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    if "@" in text:
+        auth, hostport = text.rsplit("@", 1)
+    else:
+        auth, hostport = "", text
+    if ":" not in hostport:
+        return None
+    host, port = hostport.rsplit(":", 1)
+    host, port = host.strip(), port.strip()
+    if not host or not port.isdigit():
+        return None
+    if auth:
+        proxy = f"http://{auth}@{host}:{port}"
+    else:
+        proxy = f"http://{host}:{port}"
+    return proxy, host, port
+
+def jlc_proxies():
+    """商城 API 请求代理；配置了 JLC_PROXY 才启用"""
+    parsed = parse_jlc_proxy(JLC_PROXY)
+    if not parsed:
+        return None
+    proxy, _, _ = parsed
+    return {"http": proxy, "https": proxy}
+
 def split_tg_message(text, limit=TG_MAX_LEN):
     """按账号段落分割超长消息；单段仍超长则硬切"""
     if len(text) <= limit:
@@ -466,10 +501,15 @@ class JLCClient:
     def send_request(self, url, method='GET', data=None):
         """发送 API 请求"""
         try:
+            req_kwargs = {
+                "headers": self.headers,
+                "timeout": JLC_REQUEST_TIMEOUT,
+                "proxies": jlc_proxies(),
+            }
             if method.upper() == 'GET':
-                response = requests.get(url, headers=self.headers, timeout=10)
+                response = requests.get(url, **req_kwargs)
             else:
-                response = requests.post(url, headers=self.headers, json=data, timeout=10)
+                response = requests.post(url, json=data, **req_kwargs)
             
             try:
                 return response.json()
@@ -930,6 +970,15 @@ def main():
     
     total_accounts = len(usernames)
     log(f"开始处理 {total_accounts} 个账号（开源平台 + 浏览器动态抓取商城 token）")
+    parsed_proxy = parse_jlc_proxy(JLC_PROXY)
+    if parsed_proxy:
+        _, proxy_host, proxy_port = parsed_proxy
+        log(f"商城接口已启用代理 {proxy_host}:{proxy_port}，超时 {JLC_REQUEST_TIMEOUT}s")
+    elif JLC_PROXY:
+        log("⚠ JLC_PROXY 格式无效，应为 username:password@host:port，将直连")
+        log(f"商城接口直连，超时 {JLC_REQUEST_TIMEOUT}s")
+    else:
+        log(f"商城接口未配置代理，直连，超时 {JLC_REQUEST_TIMEOUT}s")
     if TG_BOT_TOKEN and TG_USER_ID and not TG_USER_ID.startswith("-"):
         log("已启用 Telegram 个人私聊推送")
     else:
